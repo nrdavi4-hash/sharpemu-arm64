@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2026 SharpEmu Emulator Project
+// Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
@@ -385,6 +385,12 @@ public sealed class X64InterpreterBackend
             case Mnemonic.Nop:
             case Mnemonic.Pause:
                 return true;
+            case Mnemonic.Vzeroupper:
+                for (var register = 0; register < 16; register++)
+                {
+                    context.ClearYmmUpper(register);
+                }
+                return true;
             case Mnemonic.Int3:
             case Mnemonic.Hlt:
                 failure = InterpreterFailure.Trap();
@@ -662,6 +668,10 @@ public sealed class X64InterpreterBackend
             Mnemonic.Bt => ExecuteBitTest(context, instruction, out failure),
             Mnemonic.Popcnt => ExecutePopCount(context, instruction, out failure),
             Mnemonic.Lzcnt => ExecuteLeadingZeroCount(context, instruction, out failure),
+            Mnemonic.Leave => ExecuteLeave(context, instruction, out failure),
+            Mnemonic.Bsf or Mnemonic.Bsr or Mnemonic.Tzcnt => ExecuteBitScan(context, instruction, out failure),
+            Mnemonic.Andn or Mnemonic.Blsr or Mnemonic.Blsi => ExecuteBmi1(context, instruction, out failure),
+            Mnemonic.Mfence or Mnemonic.Lfence or Mnemonic.Sfence => ExecuteFence(out failure),
             _ => Unsupported(instruction, out failure),
         };
     }
@@ -872,6 +882,111 @@ public sealed class X64InterpreterBackend
 
         context.Rflags = X64Flags.UpdateBitScanCount(context.Rflags, source, result);
         return TryWriteOperand(context, instruction, 0, result, GetOperandBitSize(instruction, 0), out failure);
+    }
+
+    private static bool ExecuteFence(out InterpreterFailure failure)
+    {
+        failure = default;
+        System.Threading.Interlocked.MemoryBarrier();
+        return true;
+    }
+
+    private static bool ExecuteLeave(CpuContext context, in Instruction instruction, out InterpreterFailure failure)
+    {
+        failure = default;
+        if (instruction.Code != Code.Leaveq)
+        {
+            failure = InterpreterFailure.Unsupported($"unsupported LEAVE form: {instruction}");
+            return false;
+        }
+
+        context[CpuRegister.Rsp] = context[CpuRegister.Rbp];
+        if (!context.PopUInt64(out var oldRbp))
+        {
+            failure = InterpreterFailure.MemoryRead(context[CpuRegister.Rsp], sizeof(ulong));
+            return false;
+        }
+
+        context[CpuRegister.Rbp] = oldRbp;
+        return true;
+    }
+
+    private static bool ExecuteBitScan(CpuContext context, in Instruction instruction, out InterpreterFailure failure)
+    {
+        var bits = GetOperandBitSize(instruction, 0);
+        if (!TryReadOperand(context, instruction, 1, bits, out var source, out failure))
+        {
+            return false;
+        }
+
+        source &= X64Flags.Mask(bits);
+        const ulong carry = 1UL << 0;
+        const ulong zero = 1UL << 6;
+
+        if (instruction.Mnemonic == Mnemonic.Tzcnt)
+        {
+            var count = source == 0 ? (ulong)bits : (ulong)BitOperations.TrailingZeroCount(source);
+            context.Rflags &= ~(carry | zero);
+            context.Rflags |= (source == 0 ? carry : 0UL) | (count == 0 ? zero : 0UL);
+            return TryWriteOperand(context, instruction, 0, count, bits, out failure);
+        }
+
+        if (source == 0)
+        {
+            context.Rflags |= zero;
+            return true; // destino fica inalterado
+        }
+
+        context.Rflags &= ~zero;
+        var index = instruction.Mnemonic == Mnemonic.Bsf
+            ? (ulong)BitOperations.TrailingZeroCount(source)
+            : (ulong)BitOperations.Log2(source);
+        return TryWriteOperand(context, instruction, 0, index, bits, out failure);
+    }
+
+    private static bool ExecuteBmi1(CpuContext context, in Instruction instruction, out InterpreterFailure failure)
+    {
+        var bits = GetOperandBitSize(instruction, 0);
+        if (!TryReadOperand(context, instruction, 1, bits, out var first, out failure))
+        {
+            return false;
+        }
+
+        var mask = X64Flags.Mask(bits);
+        first &= mask;
+        ulong result;
+        var carrySet = false;
+
+        if (instruction.Mnemonic == Mnemonic.Andn)
+        {
+            if (!TryReadOperand(context, instruction, 2, bits, out var second, out failure))
+            {
+                return false;
+            }
+
+            result = ~first & second & mask;
+        }
+        else if (instruction.Mnemonic == Mnemonic.Blsr)
+        {
+            result = first & (first - 1) & mask;
+            carrySet = first == 0;
+        }
+        else
+        {
+            result = first & (0UL - first) & mask;
+            carrySet = first != 0;
+        }
+
+        const ulong carry = 1UL << 0;
+        const ulong zero = 1UL << 6;
+        const ulong sign = 1UL << 7;
+        const ulong overflow = 1UL << 11;
+        context.Rflags &= ~(carry | zero | sign | overflow);
+        context.Rflags |= (carrySet ? carry : 0UL)
+            | (result == 0 ? zero : 0UL)
+            | ((result >> (bits - 1)) != 0 ? sign : 0UL);
+
+        return TryWriteOperand(context, instruction, 0, result, bits, out failure);
     }
 
     private static bool ExecuteSignExtendAccumulator(CpuContext context, Mnemonic mnemonic, out InterpreterFailure failure)
