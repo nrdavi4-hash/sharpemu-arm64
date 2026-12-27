@@ -1,117 +1,203 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Text.Json;
 using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Android;
 
-/// <summary>
-/// Persists the Android game library (folders added via the Compose "add folder" picker) to a JSON
-/// file under <see cref="AndroidHostPaths"/>. The Kotlin side (EmulatorRepository.kt) already resolves
-/// the SAF tree URI the user picks down to a real absolute filesystem path and, for addGameFolder,
-/// already verified the folder looks like a PS4/PS5 game (eboot.bin or sce_sys/param.sfo present)
-/// before calling here — this only needs to persist it and read its sce_sys/param.json metadata, the
-/// same way SharpEmu.GUI's MainWindow.axaml.cs does for the desktop library (TryReadParamJson/
-/// FindCoverFor, ported here verbatim since that logic has no Avalonia dependency).
-/// </summary>
 internal static class GameLibraryStore
 {
     private static readonly object Lock = new();
+
     private static List<GameRecord>? _cache;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
+    // =========================================================
+    // ADICIONAR JOGO EXTRAÍDO
+    // =========================================================
 
     public static bool AddGameFolder(string displayName, string path)
     {
-        var ebootPath = Path.Combine(path, "eboot.bin");
-        if (!File.Exists(ebootPath))
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        try
+        {
+            path = Path.GetFullPath(path);
+
+            if (!Directory.Exists(path))
+                return false;
+
+            string? ebootPath = FindEboot(path);
+
+            if (ebootPath is null)
+                return false;
+
+            ebootPath = Path.GetFullPath(ebootPath);
+
+            lock (Lock)
+            {
+                List<GameRecord> games = Load();
+
+                GameRecord? existing = games.FirstOrDefault(
+                    game => PathsEqual(game.Path, ebootPath));
+
+                if (existing is not null)
+                    return true;
+
+                var metadata = TryReadParamJson(ebootPath, path);
+
+                string title = !string.IsNullOrWhiteSpace(metadata.Title)
+                    ? metadata.Title!
+                    : !string.IsNullOrWhiteSpace(displayName)
+                        ? displayName
+                        : Path.GetFileName(path);
+
+                string id = !string.IsNullOrWhiteSpace(metadata.TitleId)
+                    ? metadata.TitleId!
+                    : ebootPath;
+
+                long sizeBytes = GetFileSize(ebootPath);
+
+                string icon = FindCoverFor(ebootPath, path) ?? string.Empty;
+
+                games.Add(new GameRecord(
+                    Id: id,
+                    Title: title,
+                    Path: ebootPath,
+                    Source: path,
+                    Icon: icon,
+                    Version: metadata.Version ?? string.Empty,
+                    SizeBytes: sizeBytes
+                ));
+
+                return Save(games);
+            }
+        }
+        catch (Exception exception) when (
+            exception is IOException or
+            UnauthorizedAccessException or
+            ArgumentException or
+            NotSupportedException)
         {
             return false;
         }
+    }
 
-        lock (Lock)
+    // =========================================================
+    // LOCALIZAR EBOOT.BIN
+    // =========================================================
+
+    private static string? FindEboot(string root)
+    {
+        string directPath = Path.Combine(root, "eboot.bin");
+
+        if (File.Exists(directPath))
+            return directPath;
+
+        try
         {
-            var games = Load();
-            if (games.Any(g => string.Equals(g.Path, ebootPath, StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
-
-            var (title, titleId, version) = TryReadParamJson(ebootPath);
-            long sizeBytes;
-            try
-            {
-                sizeBytes = new FileInfo(ebootPath).Length;
-            }
-            catch (IOException)
-            {
-                sizeBytes = 0;
-            }
-
-            // Path must be the eboot.bin file itself, not its containing folder — this matches
-            // desktop's GameEntry.Path convention (SharpEmu.GUI's MainWindow.axaml.cs scan) and is
-            // what SharpEmuRuntime.Run/LoadImage actually expects. Passing the folder here caused a
-            // real on-device FileNotFoundException the moment a game was launched.
-            games.Add(new GameRecord(
-                Id: !string.IsNullOrEmpty(titleId) ? titleId : path,
-                Title: !string.IsNullOrEmpty(title) ? title : displayName,
-                Path: ebootPath,
-                Source: path,
-                Icon: FindCoverFor(ebootPath) ?? string.Empty,
-                Version: version ?? string.Empty,
-                SizeBytes: sizeBytes));
-
-            Save(games);
-            return true;
+            return Directory
+                .EnumerateFiles(
+                    root,
+                    "eboot.bin",
+                    SearchOption.AllDirectories)
+                .FirstOrDefault();
+        }
+        catch (Exception exception) when (
+            exception is IOException or
+            UnauthorizedAccessException)
+        {
+            return null;
         }
     }
+
+    // =========================================================
+    // LISTAR JOGOS
+    // =========================================================
 
     public static string GetGames()
     {
         lock (Lock)
         {
-            var games = Load();
-            return JsonSerializer.Serialize(games.Select(g => new
-            {
-                id = g.Id,
-                title = g.Title,
-                path = g.Path,
-                source = g.Source,
-                icon = g.Icon,
-                version = g.Version,
-                sizeBytes = g.SizeBytes,
-            }));
+            List<GameRecord> games = Load();
+
+            return JsonSerializer.Serialize(
+                games.Select(game => new
+                {
+                    id = game.Id,
+                    title = game.Title,
+                    path = game.Path,
+                    source = game.Source,
+                    icon = game.Icon,
+                    version = game.Version,
+                    sizeBytes = game.SizeBytes
+                }),
+                JsonOptions);
         }
     }
 
-    public static bool DeleteGame(string gameId, bool forceDeleteFolder)
+    // =========================================================
+    // REMOVER JOGO DA BIBLIOTECA
+    // =========================================================
+
+    public static bool DeleteGame(
+        string gameId,
+        bool forceDeleteFolder)
     {
+        if (string.IsNullOrWhiteSpace(gameId))
+            return false;
+
         lock (Lock)
         {
-            var games = Load();
-            var match = games.FirstOrDefault(g => g.Id == gameId);
+            List<GameRecord> games = Load();
+
+            GameRecord? match = games.FirstOrDefault(
+                game => string.Equals(
+                    game.Id,
+                    gameId,
+                    StringComparison.OrdinalIgnoreCase));
+
             if (match is null)
+                return false;
+
+            games.Remove(match);
+
+            if (!Save(games))
             {
+                games.Add(match);
                 return false;
             }
 
-            games.Remove(match);
-            Save(games);
-
+            // Por segurança, a remoção normal nunca apaga
+            // os arquivos instalados.
             if (forceDeleteFolder)
             {
-                var folder = Path.GetDirectoryName(match.Path);
-                if (folder is not null)
+                try
                 {
-                    try
+                    if (!string.IsNullOrWhiteSpace(match.Source) &&
+                        Directory.Exists(match.Source))
                     {
-                        Directory.Delete(folder, recursive: true);
+                        Directory.Delete(
+                            match.Source,
+                            recursive: true);
                     }
-                    catch (IOException)
-                    {
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                    }
+                }
+                catch (Exception exception) when (
+                    exception is IOException or
+                    UnauthorizedAccessException)
+                {
+                    // O cadastro já foi removido.
+                    // Os arquivos permanecem no armazenamento.
                 }
             }
 
@@ -119,150 +205,324 @@ internal static class GameLibraryStore
         }
     }
 
-    private static string StorePath =>
-        Path.Combine(AndroidHostPaths.InternalFilesRoot ?? AndroidHostPaths.ExternalFilesRoot ?? AppContext.BaseDirectory, "games.json");
+    // =========================================================
+    // CAMINHO DO ARQUIVO DE BIBLIOTECA
+    // =========================================================
+
+    private static string StorePath
+    {
+        get
+        {
+            string root =
+                AndroidHostPaths.InternalFilesRoot ??
+                AndroidHostPaths.ExternalFilesRoot ??
+                AppContext.BaseDirectory;
+
+            return Path.Combine(root, "games.json");
+        }
+    }
+
+    // =========================================================
+    // CARREGAR BIBLIOTECA
+    // =========================================================
 
     private static List<GameRecord> Load()
     {
         if (_cache is not null)
-        {
             return _cache;
-        }
 
         try
         {
             if (File.Exists(StorePath))
             {
-                var json = File.ReadAllText(StorePath);
-                _cache = JsonSerializer.Deserialize<List<GameRecord>>(json) ?? [];
+                string json = File.ReadAllText(StorePath);
+
+                _cache =
+                    JsonSerializer.Deserialize<List<GameRecord>>(json)
+                    ?? new List<GameRecord>();
+
                 return _cache;
             }
         }
-        catch (Exception exception) when (exception is IOException or JsonException)
+        catch (Exception exception) when (
+            exception is IOException or
+            UnauthorizedAccessException or
+            JsonException)
         {
+            // Se o arquivo estiver inválido,
+            // inicia uma biblioteca vazia.
         }
 
-        _cache = [];
+        _cache = new List<GameRecord>();
+
         return _cache;
     }
 
-    private static void Save(List<GameRecord> games)
+    // =========================================================
+    // SALVAR BIBLIOTECA
+    // =========================================================
+
+    private static bool Save(List<GameRecord> games)
     {
-        _cache = games;
+        string temporaryPath = StorePath + ".tmp";
+
         try
         {
-            File.WriteAllText(StorePath, JsonSerializer.Serialize(games));
+            string? directory = Path.GetDirectoryName(StorePath);
+
+            if (!string.IsNullOrEmpty(directory))
+                Directory.CreateDirectory(directory);
+
+            string json = JsonSerializer.Serialize(
+                games,
+                JsonOptions);
+
+            File.WriteAllText(temporaryPath, json);
+
+            File.Move(
+                temporaryPath,
+                StorePath,
+                overwrite: true);
+
+            _cache = games;
+
+            return true;
         }
-        catch (IOException)
+        catch (Exception exception) when (
+            exception is IOException or
+            UnauthorizedAccessException or
+            JsonException)
         {
+            try
+            {
+                if (File.Exists(temporaryPath))
+                    File.Delete(temporaryPath);
+            }
+            catch
+            {
+                // Ignora falha de limpeza.
+            }
+
+            return false;
         }
     }
 
-    /// <summary>
-    /// Reads the game title, title id and content version from sce_sys/param.json next to the
-    /// executable, when present. Ported from SharpEmu.GUI's MainWindow.axaml.cs TryReadParamJson.
-    /// </summary>
-    private static (string? Title, string? TitleId, string? Version) TryReadParamJson(string ebootPath)
+    // =========================================================
+    // LER METADADOS DO JOGO
+    // =========================================================
+
+    private static (
+        string? Title,
+        string? TitleId,
+        string? Version
+    ) TryReadParamJson(string ebootPath, string gameRoot)
     {
         try
         {
-            var directory = Path.GetDirectoryName(ebootPath);
-            if (directory is null)
-            {
+            string? executableDirectory =
+                Path.GetDirectoryName(ebootPath);
+
+            if (executableDirectory is null)
                 return (null, null, null);
-            }
 
-            var paramPath = Path.Combine(directory, "sce_sys", "param.json");
-            if (!File.Exists(paramPath))
+            string[] candidates =
             {
+                Path.Combine(
+                    executableDirectory,
+                    "sce_sys",
+                    "param.json"),
+
+                Path.Combine(
+                    gameRoot,
+                    "sce_sys",
+                    "param.json")
+            };
+
+            string? paramPath = candidates.FirstOrDefault(
+                File.Exists);
+
+            if (paramPath is null)
                 return (null, null, null);
-            }
 
-            using var document = JsonDocument.Parse(File.ReadAllText(paramPath));
-            var root = document.RootElement;
+            using JsonDocument document =
+                JsonDocument.Parse(File.ReadAllText(paramPath));
 
-            string? titleId = null;
-            if (root.TryGetProperty("titleId", out var idElement) && idElement.ValueKind == JsonValueKind.String)
-            {
-                titleId = idElement.GetString();
-            }
+            JsonElement root = document.RootElement;
 
-            string? version = null;
-            if (root.TryGetProperty("contentVersion", out var versionElement) &&
-                versionElement.ValueKind == JsonValueKind.String)
-            {
-                version = versionElement.GetString();
-            }
-            else if (root.TryGetProperty("masterVersion", out var masterElement) &&
-                     masterElement.ValueKind == JsonValueKind.String)
-            {
-                version = masterElement.GetString();
-            }
+            string? titleId = ReadString(root, "titleId");
+
+            string? version =
+                ReadString(root, "contentVersion") ??
+                ReadString(root, "masterVersion");
 
             string? title = null;
-            if (root.TryGetProperty("localizedParameters", out var localized) &&
+
+            if (root.TryGetProperty(
+                    "localizedParameters",
+                    out JsonElement localized) &&
                 localized.ValueKind == JsonValueKind.Object)
             {
-                if (localized.TryGetProperty("defaultLanguage", out var language) &&
-                    language.ValueKind == JsonValueKind.String &&
-                    localized.TryGetProperty(language.GetString()!, out var defaultBlock) &&
-                    defaultBlock.ValueKind == JsonValueKind.Object &&
-                    defaultBlock.TryGetProperty("titleName", out var titleName) &&
-                    titleName.ValueKind == JsonValueKind.String)
+                string? defaultLanguage =
+                    ReadString(localized, "defaultLanguage");
+
+                if (!string.IsNullOrWhiteSpace(defaultLanguage) &&
+                    localized.TryGetProperty(
+                        defaultLanguage,
+                        out JsonElement defaultBlock))
                 {
-                    title = titleName.GetString();
+                    title = ReadString(defaultBlock, "titleName");
                 }
-                else
+
+                if (string.IsNullOrWhiteSpace(title))
                 {
-                    foreach (var property in localized.EnumerateObject())
+                    foreach (JsonProperty property in
+                             localized.EnumerateObject())
                     {
-                        if (property.Value.ValueKind == JsonValueKind.Object &&
-                            property.Value.TryGetProperty("titleName", out var anyTitleName) &&
-                            anyTitleName.ValueKind == JsonValueKind.String)
-                        {
-                            title = anyTitleName.GetString();
+                        title = ReadString(
+                            property.Value,
+                            "titleName");
+
+                        if (!string.IsNullOrWhiteSpace(title))
                             break;
-                        }
                     }
                 }
             }
 
             return (
-                string.IsNullOrWhiteSpace(title) ? null : title,
-                string.IsNullOrWhiteSpace(titleId) ? null : titleId,
-                string.IsNullOrWhiteSpace(version) ? null : version.Trim());
+                Clean(title),
+                Clean(titleId),
+                Clean(version)
+            );
         }
-        catch (Exception exception) when (exception is IOException or JsonException)
+        catch (Exception exception) when (
+            exception is IOException or
+            UnauthorizedAccessException or
+            JsonException or
+            InvalidOperationException)
         {
             return (null, null, null);
         }
     }
 
-    /// <summary>
-    /// Finds the cover art shipped with the game: sce_sys/icon0.png next to the executable, falling
-    /// back to pic0.png. Ported from SharpEmu.GUI's MainWindow.axaml.cs FindCoverFor.
-    /// </summary>
-    private static string? FindCoverFor(string ebootPath)
+    private static string? ReadString(
+        JsonElement element,
+        string propertyName)
     {
-        var directory = Path.GetDirectoryName(ebootPath);
-        if (directory is null)
+        if (!element.TryGetProperty(
+                propertyName,
+                out JsonElement value))
         {
             return null;
         }
 
-        var sceSys = Path.Combine(directory, "sce_sys");
-        foreach (var candidate in new[] { "icon0.png", "pic0.png" })
+        return value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+    }
+
+    private static string? Clean(string? value)
+    {
+        return string.IsNullOrWhiteSpace(value)
+            ? null
+            : value.Trim();
+    }
+
+    // =========================================================
+    // LOCALIZAR CAPA
+    // =========================================================
+
+    private static string? FindCoverFor(
+        string ebootPath,
+        string gameRoot)
+    {
+        string? executableDirectory =
+            Path.GetDirectoryName(ebootPath);
+
+        if (executableDirectory is null)
+            return null;
+
+        string[] directories =
         {
-            var coverPath = Path.Combine(sceSys, candidate);
-            if (File.Exists(coverPath))
+            executableDirectory,
+            gameRoot
+        };
+
+        string[] filenames =
+        {
+            "icon0.png",
+            "pic0.png"
+        };
+
+        foreach (string directory in directories)
+        {
+            string sceSys = Path.Combine(
+                directory,
+                "sce_sys");
+
+            foreach (string filename in filenames)
             {
-                return coverPath;
+                string cover = Path.Combine(
+                    sceSys,
+                    filename);
+
+                if (File.Exists(cover))
+                    return cover;
             }
         }
 
         return null;
     }
 
+    // =========================================================
+    // TAMANHO DO EXECUTÁVEL
+    // =========================================================
+
+    private static long GetFileSize(string path)
+    {
+        try
+        {
+            return new FileInfo(path).Length;
+        }
+        catch (Exception exception) when (
+            exception is IOException or
+            UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
+    // =========================================================
+    // COMPARAÇÃO DE CAMINHOS
+    // =========================================================
+
+    private static bool PathsEqual(string first, string second)
+    {
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(first).TrimEnd(
+                    Path.DirectorySeparatorChar),
+                Path.GetFullPath(second).TrimEnd(
+                    Path.DirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // =========================================================
+    // MODELO DA BIBLIOTECA
+    // =========================================================
+
     private sealed record GameRecord(
-        string Id, string Title, string Path, string Source, string Icon, string Version, long SizeBytes);
+        string Id,
+        string Title,
+        string Path,
+        string Source,
+        string Icon,
+        string Version,
+        long SizeBytes
+    );
 }
