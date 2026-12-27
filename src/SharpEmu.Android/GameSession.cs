@@ -1,6 +1,9 @@
+
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System;
+using System.IO;
 using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Runtime;
 using SharpEmu.HLE;
@@ -9,93 +12,202 @@ using SharpEmu.Logging;
 
 namespace SharpEmu.Android;
 
-/// <summary>
-/// Drives one game's emulation via the exact same <see cref="SharpEmuRuntime"/> entry point the
-/// desktop CLI uses (<c>SharpEmu.CLI.Program.RunEmulator</c>) — Android has no separate "emulator
-/// core" of its own to reimplement; this is the same runtime, same interpreter, just started from
-/// a different host shell. Runs on <see cref="GameActivity.Main"/>'s dedicated SDLThread.
-/// </summary>
 internal static class GameSession
 {
-    private static readonly SharpEmuLogger Log = SharpEmuLog.For("SharpEmu.Android");
-    private static ISharpEmuRuntime? _runtime;
+    private static readonly SharpEmuLogger Log =
+        SharpEmuLog.For("SharpEmu.Android");
 
-    public static void RunOnCurrentThread(string gamePath, string titleId, string appRoot)
+    private static readonly object SessionLock = new();
+
+    private static ISharpEmuRuntime? _runtime;
+    private static bool _isRunning;
+
+    public static bool IsRunning
+    {
+        get
+        {
+            lock (SessionLock)
+                return _isRunning;
+        }
+    }
+
+    public static void RunOnCurrentThread(
+        string gamePath,
+        string titleId,
+        string appRoot)
+    {
+        lock (SessionLock)
+        {
+            if (_isRunning)
+            {
+                Log.Warn("[SESSION] Another game is already running.");
+                return;
+            }
+
+            _isRunning = true;
+        }
+
+        try
+        {
+            RunGame(gamePath, titleId, appRoot);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[SESSION] Unexpected execution failure.", ex);
+        }
+        finally
+        {
+            lock (SessionLock)
+            {
+                _runtime = null;
+                _isRunning = false;
+            }
+
+            Log.Info("[SESSION] Session finished.");
+        }
+    }
+
+    private static void RunGame(
+        string gamePath,
+        string titleId,
+        string appRoot)
     {
         SharpEmuLog.MinimumLevel = LogLevel.Debug;
-        Log.Info(BuildInfo.Banner);
 
-        // Video presenter setup (Vulkan swapchain) happens inside SharpEmuRuntime.Run once the
-        // guest is far enough along to create a display — this call only configures which backend/
-        // window mode it will use, mirroring SharpEmu.CLI.Program.RunEmulator.
-        //
-        // HostVideoOptions.Default's WindowMode=Windowed + fixed 1920x1080 size is a desktop-shaped
-        // default: SdlHostWindow.ApplyConfiguredMode never calls SDL_SetWindowFullscreen for
-        // Windowed, so on Android — which has no desktop window chrome/resizing at all, only the
-        // Activity's SurfaceView — the SDL surface stayed pinned at its created 1920x1080 size in
-        // the corner of the real (2340x1080) display instead of filling it, confirmed on-device
-        // (game rendered small, top-left, misaligned from the Activity's own SensorLandscape lock).
-        // Borderless drives SDL_SetWindowFullscreen(true), which stretches the surface to the full
-        // SurfaceView bounds — the width/height below are still passed as SDL's initial/logical
-        // window size before that fullscreen call takes over, so keep them as a landscape aspect
-        // rather than desktop's arbitrary 1920x1080 (harmless either way once fullscreen applies,
-        // but avoids a landscape->portrait->landscape flash while the window briefly exists at its
-        // created size).
-        var videoOptions = OperatingSystem.IsAndroid()
-            ? HostVideoOptions.Default with { WindowMode = HostWindowMode.Borderless }
-            : HostVideoOptions.Default;
-        if (!HostVideoHost.TryConfigureVideo(videoOptions))
+        Log.Info(BuildInfo.Banner);
+        Log.Info("[SESSION] Preparing Android game session.");
+
+        // Validate executable path.
+        if (string.IsNullOrWhiteSpace(gamePath))
         {
-            Log.Error("[LOADER][ERROR] Video options could not be applied.");
+            Log.Error("[LOADER] Game path is empty.");
             return;
         }
 
-        var options = new SharpEmuRuntimeOptions
+        if (!File.Exists(gamePath))
         {
-            // Android/ARM64 has no native guest-execution path — see CheckHostArchitecture and
-            // CpuDispatcher's own Android guard on the desktop side; this is the only valid value.
-            CpuEngine = CpuExecutionEngine.Interpreter,
-        };
+            Log.Error($"[LOADER] Executable not found: {gamePath}");
+            return;
+        }
 
-        using var runtime = SharpEmuRuntime.CreateDefault(options);
-        _runtime = runtime;
         try
         {
-            Log.Info($"[LOADER] Starting: {gamePath} (titleId={titleId}, appRoot={appRoot})");
-            var result = runtime.Run(gamePath);
-            Log.Info($"[LOADER] Result: {result}");
+            gamePath = Path.GetFullPath(gamePath);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[LOADER] Invalid game path.", ex);
+            return;
+        }
 
-            if (result != OrbisGen2Result.ORBIS_GEN2_OK && !string.IsNullOrWhiteSpace(runtime.LastExecutionDiagnostics))
+        Log.Info($"[LOADER] Game: {gamePath}");
+        Log.Info($"[LOADER] Title ID: {titleId}");
+        Log.Info($"[LOADER] App root: {appRoot}");
+
+        // Configure Android video mode.
+        HostVideoOptions videoOptions =
+            OperatingSystem.IsAndroid()
+                ? HostVideoOptions.Default with
+                {
+                    WindowMode = HostWindowMode.Borderless
+                }
+                : HostVideoOptions.Default;
+
+        if (!HostVideoHost.TryConfigureVideo(videoOptions))
+        {
+            Log.Error("[VIDEO] Failed to configure video host.");
+            return;
+        }
+
+        Log.Info("[VIDEO] Video host configured.");
+
+        // ARM64 Android uses the interpreter.
+        var options = new SharpEmuRuntimeOptions
+        {
+            CpuEngine = CpuExecutionEngine.Interpreter
+        };
+
+        ISharpEmuRuntime runtime;
+
+        try
+        {
+            runtime = SharpEmuRuntime.CreateDefault(options);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[RUNTIME] Runtime initialization failed.", ex);
+            return;
+        }
+
+        lock (SessionLock)
+            _runtime = runtime;
+
+        try
+        {
+            Log.Info("[LOADER] Starting guest execution.");
+
+            OrbisGen2Result result = runtime.Run(gamePath);
+
+            Log.Info($"[LOADER] Execution result: {result}");
+
+            string diagnostics =
+                runtime.LastExecutionDiagnostics ?? string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(diagnostics))
             {
-                // Mirrors SharpEmu.CLI.Program's error-path logging (runtime.LastExecutionDiagnostics)
-                // so a guest CPU fault's RIP/opcode/faulting address reach logcat here too, instead of
-                // only the bare OrbisGen2Result enum value.
-                Log.Warn(runtime.LastExecutionDiagnostics);
+                Log.Warn("[DIAGNOSTICS] " + diagnostics);
+            }
+
+            if (result != OrbisGen2Result.ORBIS_GEN2_OK)
+            {
+                Log.Error(
+                    $"[LOADER] Game execution failed: {result}");
+            }
+            else
+            {
+                Log.Info("[LOADER] Game execution completed.");
             }
         }
         catch (Exception ex)
         {
-            Log.Error("SharpEmu failed to run.", ex);
+            Log.Error("[RUNTIME] Guest execution exception.", ex);
         }
         finally
         {
-            _runtime = null;
+            runtime.Dispose();
+
+            lock (SessionLock)
+            {
+                if (ReferenceEquals(_runtime, runtime))
+                    _runtime = null;
+            }
         }
     }
 
     public static void Stop()
     {
-        // TODO: ISharpEmuRuntime has no cooperative-stop entry point yet (the desktop CLI's own
-        // Ctrl+C handler just calls VideoOutExports.NotifyHostInterrupt() — wire the same call here
-        // once GameActivity needs to interrupt a run in progress, e.g. the user backing out mid-game
-        // rather than letting the process/":game" Activity simply be torn down).
+        // The runtime currently has no documented cooperative
+        // cancellation API. Do not dispose it while Run() is active.
+        Log.Info(
+            "[SESSION] Stop requested. Cooperative cancellation is not implemented.");
     }
 
-    // --- Virtual gamepad -------------------------------------------------------------------
-    // TODO: route through the same guest-visible pad state SdlHostWindow/HostWindowInput already
-    // maintain for physical controllers, so a touch-overlay press is indistinguishable from a real
-    // SDL gamepad event to the emulator core (matching desktop's existing single code path).
-    public static void SetPadButton(int button, bool pressed) { }
-    public static void SetPadAxis(int axis, int value) { }
-    public static void RequestRenderDiagCapture() { }
+    // Virtual gamepad: intentionally inactive until connected
+    // to the guest-visible input implementation.
+    public static void SetPadButton(int button, bool pressed)
+    {
+        Log.Debug(
+            $"[INPUT] Button={button}, Pressed={pressed}");
+    }
+
+    public static void SetPadAxis(int axis, int value)
+    {
+        Log.Debug(
+            $"[INPUT] Axis={axis}, Value={value}");
+    }
+
+    public static void RequestRenderDiagCapture()
+    {
+        Log.Info("[VIDEO] Render diagnostic capture requested.");
+    }
 }
