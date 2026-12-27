@@ -43,6 +43,17 @@ public sealed class X64InterpreterBackend
     // so 13 bits (8192 entries) collides often enough to force expensive Iced re-decodes on
     // addresses that should stay cached. 16 bits (65536 entries, ~4-5MB per guest thread at this
     // struct's size) trades a modest, one-time memory cost for meaningfully fewer cache misses.
+    // Shared by interpreter instances so guest threads observe atomic read-modify-write
+    // operations consistently. Every interpreter memory access uses the same stripe lock;
+    // atomic instructions hold it across the complete read/modify/write sequence.
+    // This favors correctness over peak interpreter throughput.
+    private const int MemoryLockStripeCount = 256;
+    private static readonly object[] MemoryLockStripes =
+        Enumerable.Range(0, MemoryLockStripeCount).Select(static _ => new object()).ToArray();
+
+    private static object GetMemoryLock(ulong address) =>
+        MemoryLockStripes[(int)((address >> 3) & (MemoryLockStripeCount - 1))];
+
     private const int DecodeCacheBits = 16;
     private const int DecodeCacheSize = 1 << DecodeCacheBits;
     private readonly DecodeCacheEntry[] _decodeCache = new DecodeCacheEntry[DecodeCacheSize];
@@ -385,12 +396,6 @@ public sealed class X64InterpreterBackend
             case Mnemonic.Nop:
             case Mnemonic.Pause:
                 return true;
-            case Mnemonic.Vzeroupper:
-                for (var register = 0; register < 16; register++)
-                {
-                    context.ClearYmmUpper(register);
-                }
-                return true;
             case Mnemonic.Int3:
             case Mnemonic.Hlt:
                 failure = InterpreterFailure.Trap();
@@ -648,9 +653,9 @@ public sealed class X64InterpreterBackend
             Mnemonic.Adc => ExecuteAdc(context, instruction, out failure),
             Mnemonic.Sbb => ExecuteSbb(context, instruction, out failure),
             Mnemonic.Cmp => ExecuteBinary(context, instruction, BinaryOp.Sub, writeResult: false, out failure),
-            Mnemonic.Cmpxchg => ExecuteCompareExchange(context, instruction, out failure),
-            Mnemonic.Xadd => ExecuteExchangeAdd(context, instruction, out failure),
-            Mnemonic.Xchg => ExecuteExchange(context, instruction, out failure),
+            Mnemonic.Cmpxchg => ExecuteAtomicMemoryOperation(context, instruction, ExecuteCompareExchange, out failure),
+            Mnemonic.Xadd => ExecuteAtomicMemoryOperation(context, instruction, ExecuteExchangeAdd, out failure),
+            Mnemonic.Xchg => ExecuteAtomicMemoryOperation(context, instruction, ExecuteExchange, out failure),
             Mnemonic.Xor => ExecuteBinary(context, instruction, BinaryOp.Xor, writeResult: true, out failure),
             Mnemonic.And => ExecuteBinary(context, instruction, BinaryOp.And, writeResult: true, out failure),
             Mnemonic.Or => ExecuteBinary(context, instruction, BinaryOp.Or, writeResult: true, out failure),
@@ -668,10 +673,6 @@ public sealed class X64InterpreterBackend
             Mnemonic.Bt => ExecuteBitTest(context, instruction, out failure),
             Mnemonic.Popcnt => ExecutePopCount(context, instruction, out failure),
             Mnemonic.Lzcnt => ExecuteLeadingZeroCount(context, instruction, out failure),
-            Mnemonic.Leave => ExecuteLeave(context, instruction, out failure),
-            Mnemonic.Bsf or Mnemonic.Bsr or Mnemonic.Tzcnt => ExecuteBitScan(context, instruction, out failure),
-            Mnemonic.Andn or Mnemonic.Blsr or Mnemonic.Blsi => ExecuteBmi1(context, instruction, out failure),
-            Mnemonic.Mfence or Mnemonic.Lfence or Mnemonic.Sfence => ExecuteFence(out failure),
             _ => Unsupported(instruction, out failure),
         };
     }
@@ -759,6 +760,38 @@ public sealed class X64InterpreterBackend
         }
 
         return TryWriteOperand(context, instruction, 0, isTaken ? 1UL : 0, 8, out failure);
+    }
+
+    private delegate bool AtomicInstructionExecutor(
+        CpuContext context, in Instruction instruction, out InterpreterFailure failure);
+
+    private static bool ExecuteAtomicMemoryOperation(
+        CpuContext context,
+        in Instruction instruction,
+        AtomicInstructionExecutor executor,
+        out InterpreterFailure failure)
+    {
+        // XCHG with a memory operand is implicitly locked by x86. CMPXCHG/XADD
+        // are serialized here even when LOCK is absent; this is stronger than
+        // the architectural minimum but preserves single-threaded correctness.
+        // Check both operands because Iced's operand order can vary by encoding.
+        var hasMemoryOperand = instruction.GetOpKind(0) == OpKind.Memory ||
+                               instruction.GetOpKind(1) == OpKind.Memory;
+        if (!hasMemoryOperand)
+        {
+            return executor(context, instruction, out failure);
+        }
+
+        if (!TryGetMemoryAddress(context, instruction, out var address))
+        {
+            failure = InterpreterFailure.Unsupported("unsupported atomic memory address form");
+            return false;
+        }
+
+        lock (GetMemoryLock(address))
+        {
+            return executor(context, instruction, out failure);
+        }
     }
 
     private static bool ExecuteCompareExchange(CpuContext context, in Instruction instruction, out InterpreterFailure failure)
@@ -882,111 +915,6 @@ public sealed class X64InterpreterBackend
 
         context.Rflags = X64Flags.UpdateBitScanCount(context.Rflags, source, result);
         return TryWriteOperand(context, instruction, 0, result, GetOperandBitSize(instruction, 0), out failure);
-    }
-
-    private static bool ExecuteFence(out InterpreterFailure failure)
-    {
-        failure = default;
-        System.Threading.Interlocked.MemoryBarrier();
-        return true;
-    }
-
-    private static bool ExecuteLeave(CpuContext context, in Instruction instruction, out InterpreterFailure failure)
-    {
-        failure = default;
-        if (instruction.Code != Code.Leaveq)
-        {
-            failure = InterpreterFailure.Unsupported($"unsupported LEAVE form: {instruction}");
-            return false;
-        }
-
-        context[CpuRegister.Rsp] = context[CpuRegister.Rbp];
-        if (!context.PopUInt64(out var oldRbp))
-        {
-            failure = InterpreterFailure.MemoryRead(context[CpuRegister.Rsp], sizeof(ulong));
-            return false;
-        }
-
-        context[CpuRegister.Rbp] = oldRbp;
-        return true;
-    }
-
-    private static bool ExecuteBitScan(CpuContext context, in Instruction instruction, out InterpreterFailure failure)
-    {
-        var bits = GetOperandBitSize(instruction, 0);
-        if (!TryReadOperand(context, instruction, 1, bits, out var source, out failure))
-        {
-            return false;
-        }
-
-        source &= X64Flags.Mask(bits);
-        const ulong carry = 1UL << 0;
-        const ulong zero = 1UL << 6;
-
-        if (instruction.Mnemonic == Mnemonic.Tzcnt)
-        {
-            var count = source == 0 ? (ulong)bits : (ulong)BitOperations.TrailingZeroCount(source);
-            context.Rflags &= ~(carry | zero);
-            context.Rflags |= (source == 0 ? carry : 0UL) | (count == 0 ? zero : 0UL);
-            return TryWriteOperand(context, instruction, 0, count, bits, out failure);
-        }
-
-        if (source == 0)
-        {
-            context.Rflags |= zero;
-            return true; // destino fica inalterado
-        }
-
-        context.Rflags &= ~zero;
-        var index = instruction.Mnemonic == Mnemonic.Bsf
-            ? (ulong)BitOperations.TrailingZeroCount(source)
-            : (ulong)BitOperations.Log2(source);
-        return TryWriteOperand(context, instruction, 0, index, bits, out failure);
-    }
-
-    private static bool ExecuteBmi1(CpuContext context, in Instruction instruction, out InterpreterFailure failure)
-    {
-        var bits = GetOperandBitSize(instruction, 0);
-        if (!TryReadOperand(context, instruction, 1, bits, out var first, out failure))
-        {
-            return false;
-        }
-
-        var mask = X64Flags.Mask(bits);
-        first &= mask;
-        ulong result;
-        var carrySet = false;
-
-        if (instruction.Mnemonic == Mnemonic.Andn)
-        {
-            if (!TryReadOperand(context, instruction, 2, bits, out var second, out failure))
-            {
-                return false;
-            }
-
-            result = ~first & second & mask;
-        }
-        else if (instruction.Mnemonic == Mnemonic.Blsr)
-        {
-            result = first & (first - 1) & mask;
-            carrySet = first == 0;
-        }
-        else
-        {
-            result = first & (0UL - first) & mask;
-            carrySet = first != 0;
-        }
-
-        const ulong carry = 1UL << 0;
-        const ulong zero = 1UL << 6;
-        const ulong sign = 1UL << 7;
-        const ulong overflow = 1UL << 11;
-        context.Rflags &= ~(carry | zero | sign | overflow);
-        context.Rflags |= (carrySet ? carry : 0UL)
-            | (result == 0 ? zero : 0UL)
-            | ((result >> (bits - 1)) != 0 ? sign : 0UL);
-
-        return TryWriteOperand(context, instruction, 0, result, bits, out failure);
     }
 
     private static bool ExecuteSignExtendAccumulator(CpuContext context, Mnemonic mnemonic, out InterpreterFailure failure)
@@ -3946,14 +3874,24 @@ public sealed class X64InterpreterBackend
     /// directly (it executes in the same process); the interpreter needs the same
     /// fallback to stay compatible.
     /// </summary>
-    private static bool TryReadInterpreterMemory(CpuContext context, ulong address, Span<byte> destination) =>
-        context.Memory.TryRead(address, destination) ||
-        KernelMemoryCompatExports.TryReadRawHostMemory(address, destination);
+    private static bool TryReadInterpreterMemory(CpuContext context, ulong address, Span<byte> destination)
+    {
+        lock (GetMemoryLock(address))
+        {
+            return context.Memory.TryRead(address, destination) ||
+                   KernelMemoryCompatExports.TryReadRawHostMemory(address, destination);
+        }
+    }
 
     /// <summary>See <see cref="TryReadInterpreterMemory"/>.</summary>
-    private static bool TryWriteInterpreterMemory(CpuContext context, ulong address, ReadOnlySpan<byte> source) =>
-        context.Memory.TryWrite(address, source) ||
-        KernelMemoryCompatExports.TryWriteRawHostMemory(address, source);
+    private static bool TryWriteInterpreterMemory(CpuContext context, ulong address, ReadOnlySpan<byte> source)
+    {
+        lock (GetMemoryLock(address))
+        {
+            return context.Memory.TryWrite(address, source) ||
+                   KernelMemoryCompatExports.TryWriteRawHostMemory(address, source);
+        }
+    }
 
     private static bool TryReadMemory(
         CpuContext context,
