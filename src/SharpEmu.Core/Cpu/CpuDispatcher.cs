@@ -88,6 +88,10 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
     // below (kept for genuine host-level allocation failures).
     private int _nextStackSlot = -1;
     private int _nextTlsSlot = -1;
+    private int _nextBootstrapStubSlot = -1;
+    private int _nextBootstrapPayloadSlot = -1;
+    private int _nextDynlibFallbackStubSlot = -1;
+    private int _nextReturnToHostStubSlot = -1;
 
     public CpuDispatcher(
         IVirtualMemory virtualMemory,
@@ -292,12 +296,25 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             sentinelValue: returnToHostStubAddress,
             entryParamsConfigured: entryParamsConfigured);
 
-        if (executionOptions.CpuEngine == CpuExecutionEngine.Interpreter)
+        // Android devices use ARM64 as the host architecture. The guest code is
+        // x86-64, so the native x86-64 backend cannot execute it on Android.
+        // Always route Android through the existing interpreter, even when a
+        // caller supplied the default or NativeOnly engine setting.
+        var useInterpreter = OperatingSystem.IsAndroid() ||
+                             executionOptions.CpuEngine == CpuExecutionEngine.Interpreter;
+
+        if (useInterpreter)
         {
+            var forcedForAndroid = OperatingSystem.IsAndroid() &&
+                                   executionOptions.CpuEngine != CpuExecutionEngine.Interpreter;
+            var interpreterMode = forcedForAndroid
+                ? "x64-interpreter (forced for Android/ARM64)"
+                : "x64-interpreter";
+
             LastMilestoneLog = string.Concat(
                 entryFrameDiagnostic,
                 Environment.NewLine,
-                $"CpuEngine: x64-interpreter trace={executionOptions.InterpreterTrace} max_instructions={executionOptions.EffectiveInterpreterMaxInstructions}");
+                $"CpuEngine: {interpreterMode} trace={executionOptions.InterpreterTrace} max_instructions={executionOptions.EffectiveInterpreterMaxInstructions}");
 
             var interpreterOptions = new X64InterpreterOptions
             {
@@ -705,9 +722,15 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
         stubData[1] = 0xC3;
 
         const ulong stride = 0x0100_0000UL;
-        for (var i = 0; i < 16; i++)
+        for (var attempt = 0; attempt < 16; attempt++)
         {
-            var candidateBase = BootstrapStubBaseAddress - ((ulong)i * stride);
+            var slot = Interlocked.Increment(ref _nextBootstrapStubSlot);
+            if (slot >= 16)
+            {
+                return 0;
+            }
+
+            var candidateBase = BootstrapStubBaseAddress - ((ulong)slot * stride);
             try
             {
                 _virtualMemory.Map(
@@ -730,9 +753,15 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
     private ulong TryMapBootstrapPayloadRegion()
     {
         const ulong stride = 0x0100_0000UL;
-        for (var i = 0; i < 16; i++)
+        for (var attempt = 0; attempt < 16; attempt++)
         {
-            var candidateBase = BootstrapPayloadBaseAddress - ((ulong)i * stride);
+            var slot = Interlocked.Increment(ref _nextBootstrapPayloadSlot);
+            if (slot >= 16)
+            {
+                return 0;
+            }
+
+            var candidateBase = BootstrapPayloadBaseAddress - ((ulong)slot * stride);
             try
             {
                 _virtualMemory.Map(
@@ -760,9 +789,15 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
         stubData[2] = 0xC3;
 
         const ulong stride = 0x0100_0000UL;
-        for (var i = 0; i < 16; i++)
+        for (var attempt = 0; attempt < 16; attempt++)
         {
-            var candidateBase = DynlibFallbackStubBaseAddress - ((ulong)i * stride);
+            var slot = Interlocked.Increment(ref _nextDynlibFallbackStubSlot);
+            if (slot >= 16)
+            {
+                return 0;
+            }
+
+            var candidateBase = DynlibFallbackStubBaseAddress - ((ulong)slot * stride);
             try
             {
                 _virtualMemory.Map(
@@ -788,9 +823,15 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
         stubData[0] = 0xF4;
         stubData[1] = 0xCC;
 
-        for (var i = 0; i < 16; i++)
+        for (var attempt = 0; attempt < 16; attempt++)
         {
-            var candidateBase = ReturnToHostStubBaseAddress - ((ulong)i * ReturnToHostStubStride);
+            var slot = Interlocked.Increment(ref _nextReturnToHostStubSlot);
+            if (slot >= 16)
+            {
+                return 0;
+            }
+
+            var candidateBase = ReturnToHostStubBaseAddress - ((ulong)slot * ReturnToHostStubStride);
             try
             {
                 _virtualMemory.Map(
